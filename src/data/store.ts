@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { hashDataUriBytes } from '../utils/idCardAuth.js';
+import { pool } from './database.js';
 
 export type OrderStatus =
   | 'Pending'
@@ -386,85 +387,139 @@ interface PersistedSnapshot {
   };
 }
 
-export function saveDatabase(): void {
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    const snapshot: PersistedSnapshot = {
-      users,
-      admins,
-      foodItems,
-      reviews,
-      orders,
-      orderDetails,
-      siteSettings: { ...siteSettings },
-      counters: {
-        nextUserId,
-        nextAdminId,
-        nextFoodId,
-        nextOrderId,
-        nextOrderDetailId,
-        nextReviewId,
-        nextQueueNumber,
-      },
-    };
-    const tmpPath = `${DB_FILE_PATH}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(snapshot, null, 2), 'utf8');
-    fs.renameSync(tmpPath, DB_FILE_PATH);
-  } catch {
-    // Keep serving in-memory data if persistence write fails
-  }
-}
+let pendingWrite: Promise<void> = Promise.resolve();
 
-export function loadDatabase(): void {
-  try {
-    if (!fs.existsSync(DB_FILE_PATH)) return;
-    const raw = fs.readFileSync(DB_FILE_PATH, 'utf8');
-    if (!raw.trim()) return;
-    const parsed = JSON.parse(raw) as PersistedSnapshot;
+export function saveDatabase(): Promise<void> {
+  const snapshot: PersistedSnapshot = {
+    users,
+    admins,
+    foodItems,
+    reviews,
+    orders,
+    orderDetails,
+    siteSettings: { ...siteSettings },
+    counters: {
+      nextUserId,
+      nextAdminId,
+      nextFoodId,
+      nextOrderId,
+      nextOrderDetailId,
+      nextReviewId,
+      nextQueueNumber,
+    },
+  };
 
-    if (Array.isArray(parsed.users)) {
-      users.splice(
-        0,
-        users.length,
-        ...parsed.users.map((u) => ({
-          ...u,
-          id_card_hash: u.id_card_hash || (u.id_card_photo ? hashDataUriBytes(u.id_card_photo) : ''),
-        }))
+  const payload = JSON.stringify(snapshot);
+
+  const write = pendingWrite.catch(() => {}).then(async () => {
+    if (pool) {
+      await pool.query(
+        `INSERT INTO canteenease.app_data (id, data)
+         VALUES (1, $1::jsonb)
+         ON CONFLICT (id)
+         DO UPDATE SET
+           data = EXCLUDED.data,
+           updated_at = NOW()`,
+        [payload]
       );
-    }
-    if (Array.isArray(parsed.admins) && parsed.admins.length > 0) {
-      admins.splice(0, admins.length, ...parsed.admins);
-    }
-    if (Array.isArray(parsed.foodItems) && parsed.foodItems.length > 0) {
-      foodItems.splice(0, foodItems.length, ...parsed.foodItems);
-    }
-    if (Array.isArray(parsed.reviews)) {
-      reviews.splice(0, reviews.length, ...parsed.reviews);
-    }
-    if (Array.isArray(parsed.orders)) {
-      orders.splice(0, orders.length, ...parsed.orders);
-    }
-    if (Array.isArray(parsed.orderDetails)) {
-      orderDetails.splice(0, orderDetails.length, ...parsed.orderDetails);
-    }
-    if (parsed.siteSettings) {
-      siteSettings.studentWebsiteOpen = Boolean(parsed.siteSettings.studentWebsiteOpen);
-      if (parsed.siteSettings.maintenanceMessage) {
-        siteSettings.maintenanceMessage = String(parsed.siteSettings.maintenanceMessage);
+    } else {
+      if (process.env.NODE_ENV === 'production') {
+        throw new Error('DATABASE_URL is missing');
       }
+
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      const tmpPath = `${DB_FILE_PATH}.tmp`;
+      fs.writeFileSync(tmpPath, payload, 'utf8');
+      fs.renameSync(tmpPath, DB_FILE_PATH);
     }
-    if (parsed.counters) {
-      nextUserId = Math.max(1, Number(parsed.counters.nextUserId) || nextUserId);
-      nextAdminId = Math.max(2, Number(parsed.counters.nextAdminId) || nextAdminId);
-      nextFoodId = Math.max(1, Number(parsed.counters.nextFoodId) || nextFoodId);
-      nextOrderId = Math.max(1, Number(parsed.counters.nextOrderId) || nextOrderId);
-      nextOrderDetailId = Math.max(1, Number(parsed.counters.nextOrderDetailId) || nextOrderDetailId);
-      nextReviewId = Math.max(1, Number(parsed.counters.nextReviewId) || nextReviewId);
-      nextQueueNumber = Math.max(101, Number(parsed.counters.nextQueueNumber) || nextQueueNumber);
-    }
-  } catch {
-    // Fallback cleanly to default initial store
-  }
+  });
+
+  pendingWrite = write;
+  return write;
 }
 
-loadDatabase();
+export async function loadDatabase(): Promise<void> {
+  let parsed: PersistedSnapshot;
+
+  if (pool) {
+    const result = await pool.query(
+      'SELECT data FROM canteenease.app_data WHERE id = 1'
+    );
+
+    if (result.rows.length === 0) {
+      await saveDatabase();
+      return;
+    }
+
+    parsed = result.rows[0].data as PersistedSnapshot;
+  } else {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('DATABASE_URL is missing');
+    }
+
+    if (!fs.existsSync(DB_FILE_PATH)) return;
+
+    parsed = JSON.parse(
+      fs.readFileSync(DB_FILE_PATH, 'utf8')
+    ) as PersistedSnapshot;
+  }
+
+  if (Array.isArray(parsed.users)) {
+    users.splice(
+      0,
+      users.length,
+      ...parsed.users.map((u) => ({
+        ...u,
+        id_card_hash:
+          u.id_card_hash ||
+          (u.id_card_photo
+            ? hashDataUriBytes(u.id_card_photo)
+            : ''),
+      }))
+    );
+  }
+
+  if (Array.isArray(parsed.admins) && parsed.admins.length > 0) {
+    admins.splice(0, admins.length, ...parsed.admins);
+  }
+
+  if (Array.isArray(parsed.foodItems)) {
+    foodItems.splice(0, foodItems.length, ...parsed.foodItems);
+  }
+
+  if (Array.isArray(parsed.reviews)) {
+    reviews.splice(0, reviews.length, ...parsed.reviews);
+  }
+
+  if (Array.isArray(parsed.orders)) {
+    orders.splice(0, orders.length, ...parsed.orders);
+  }
+
+  if (Array.isArray(parsed.orderDetails)) {
+    orderDetails.splice(
+      0,
+      orderDetails.length,
+      ...parsed.orderDetails
+    );
+  }
+
+  if (parsed.siteSettings) {
+    siteSettings.studentWebsiteOpen =
+      Boolean(parsed.siteSettings.studentWebsiteOpen);
+
+    if (parsed.siteSettings.maintenanceMessage) {
+      siteSettings.maintenanceMessage =
+        String(parsed.siteSettings.maintenanceMessage);
+    }
+  }
+
+  if (parsed.counters) {
+    nextUserId = Math.max(1, Number(parsed.counters.nextUserId) || nextUserId);
+    nextAdminId = Math.max(2, Number(parsed.counters.nextAdminId) || nextAdminId);
+    nextFoodId = Math.max(1, Number(parsed.counters.nextFoodId) || nextFoodId);
+    nextOrderId = Math.max(1, Number(parsed.counters.nextOrderId) || nextOrderId);
+    nextOrderDetailId = Math.max(1, Number(parsed.counters.nextOrderDetailId) || nextOrderDetailId);
+    nextReviewId = Math.max(1, Number(parsed.counters.nextReviewId) || nextReviewId);
+    nextQueueNumber = Math.max(101, Number(parsed.counters.nextQueueNumber) || nextQueueNumber);
+  }
+}
